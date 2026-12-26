@@ -6,13 +6,20 @@ Run: streamlit run app.py
 import warnings
 warnings.filterwarnings("ignore")
 
+import sys
+# Windows console/redirected stdout defaults to cp1252, which can't encode ₹
+# or other non-ASCII characters in the debug print()s below — that raises
+# UnicodeEncodeError and crashes the whole Streamlit script run. Force UTF-8.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from datetime import datetime, date
-import math
 
 try:
     from streamlit_autorefresh import st_autorefresh
@@ -21,13 +28,12 @@ except ImportError:
     _HAS_AUTOREFRESH = False
 
 from config import (
-    TOTAL_CAPITAL, EQUITY_CAPITAL, OPTIONS_CAPITAL,
-    EQUITY_TICKERS, BANKNIFTY_LOT_SIZE,
+    TOTAL_CAPITAL, EQUITY_TICKERS, BANKNIFTY_LOT_SIZE,
     REFRESH_SECONDS, DEFAULT_IV, IV_MIN, IV_MAX,
     IV_FLOOR, IV_CEIL, IV_JITTER_MIN, IV_JITTER_MAX,
     IV_SPIKE_THRESHOLD, IV_SPIKE_MIN, IV_SPIKE_MAX, IV_SPIKE_DECAY,
-    RISK_FREE_RATE, MAX_EQUITY_POSITIONS, MAX_OPTIONS_POSITIONS,
-    DAILY_LOSS_LIMIT_PCT, MAX_TOTAL_EXPOSURE_PCT,
+    RISK_FREE_RATE, MAX_OPTIONS_POSITIONS,
+    DAILY_LOSS_LIMIT_PCT, MAX_TOTAL_EXPOSURE_PCT, QUOTE_MAX_AGE_MIN,
     RSI_CALL_THRESHOLD, RSI_PUT_THRESHOLD,
     RSI_EQUITY_OVERSOLD, RSI_EQUITY_OVERBOUGHT,
     FORCE_TRADE_MINUTES, OPT_SPREAD_PCT,
@@ -36,25 +42,31 @@ from config import (
 from utils import (
     format_inr, format_pct, is_market_open,
     get_next_thursday, time_to_expiry_years,
-    fmt_duration,
+    fmt_duration, trading_date,
 )
 from black_scholes import black_scholes, get_atm_strike, get_nearby_strikes, get_greeks
 from data_fetcher import (
     fetch_equity_data, fetch_banknifty_data,
     get_latest_price, get_latest_rsi, get_price_change_pct, is_data_stale,
     apply_simulation_bars, apply_simulation_bar_bnf,
+    fetch_kotak_option_chain, kotak_option_lookup, kotak_last_error,
 )
+from config import KOTAK_ENABLED
 from strategies import (
-    get_equity_entry_signal, get_equity_exit_signal,
-    get_ma_sell_signal, get_options_entry_signal, get_options_exit_signal,
+    get_equity_entry_signal, get_ma_sell_signal, get_options_entry_signal,
     should_avg_down,
 )
 from portfolio import (
     make_portfolio,
     total_portfolio_value, equity_positions_value, options_positions_value,
-    refresh_unrealised,
     buy_equity, sell_equity, avg_down_equity, sell_all_equity,
     buy_option, close_option, kill_all,
+    run_protective_exits, strategy_active, position_uid,
+    non_live_positions, unknown_expiry_positions, price_source,
+    refresh_unrealised, ensure_day_baseline, daily_loss_fraction,
+    waiting_for_exit_price, daily_loss_unavailable,
+    CLOSE_MANUAL, CLOSE_MA_SIGNAL,
+    PRICE_LIVE, PRICE_LAST_KNOWN, PRICE_SIMULATED, BANKNIFTY_KEY,
 )
 import database as db
 
@@ -97,6 +109,51 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+DISCLAIMER = ("📄 **Paper trading only — not financial advice.** No real orders are placed. "
+              "Prices may be delayed or simulated, and option premiums are model estimates.")
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STORAGE SAFETY — after any database problem, nothing trades or saves
+# ══════════════════════════════════════════════════════════════════════════════
+def _halt_on_storage_error(error: db.StorageError) -> None:
+    """Latch the error for this session and redraw as a stop screen."""
+    held = st.session_state.get("portfolio") or {}
+    st.session_state.storage_error = {
+        "message":  str(error),
+        "conflict": isinstance(error, db.StaleStateError),
+        "unsaved":  [f"{t['asset']} × {t['quantity']} @ ₹{t['exit_price']:,.2f}"
+                     for t in held.get("trade_history", []) if not t.get("persisted")],
+    }
+    st.rerun()
+
+
+def _db(operation, *args):
+    """Run a database call; stop the app if it fails."""
+    try:
+        return operation(*args)
+    except db.StorageError as e:
+        _halt_on_storage_error(e)
+
+
+if "storage_error" in st.session_state:
+    _err = st.session_state.storage_error
+    st.info(DISCLAIMER)
+    if _err["conflict"]:
+        st.error("🛑 **This tab is out of date.** Its changes were not saved, so newer "
+                 "data is safe. Close any other tabs running the simulator, then reload.")
+    else:
+        st.error("🛑 **Database problem — trading is stopped and nothing is being saved.** "
+                 "Do not delete the database. Fix the cause or restore a backup from "
+                 f"`{db.BACKUP_DIR}`, then reload.")
+    st.code(_err["message"])
+    if _err["unsaved"]:
+        st.warning("These closes were NOT saved and will be discarded on reload: "
+                   + "; ".join(_err["unsaved"]))
+    if st.button("🔄 Reload from database"):
+        st.session_state.clear()
+        st.rerun()
+    st.stop()
+
 # ── Auto-refresh ──────────────────────────────────────────────────────────────
 if _HAS_AUTOREFRESH:
     st_autorefresh(interval=REFRESH_SECONDS * 1000, key="main_refresh")
@@ -104,17 +161,16 @@ if _HAS_AUTOREFRESH:
 # ══════════════════════════════════════════════════════════════════════════════
 # DATABASE INIT + SESSION RESTORE
 # ══════════════════════════════════════════════════════════════════════════════
-db.init_db()
-_restored_banner = None
-
 if "portfolio" not in st.session_state:
-    saved = db.load_state()
-    if saved:
+    saved = _db(db.load_state)
+    if saved["portfolio"] is not None:
         st.session_state.portfolio       = saved["portfolio"]
-        st.session_state._restore_info   = saved
+        st.session_state._restored       = True
     else:
-        st.session_state.portfolio       = make_portfolio()
-        st.session_state._restore_info   = None
+        _new = make_portfolio()
+        _new["revision"] = saved["revision"]
+        st.session_state.portfolio       = _new
+        st.session_state._restored       = False
 
     st.session_state.iv                  = DEFAULT_IV
     st.session_state.effective_iv        = DEFAULT_IV
@@ -136,33 +192,17 @@ if "portfolio" not in st.session_state:
     # Confirmation states
     st.session_state.confirm_emergency   = False
     st.session_state.confirm_sell_all    = False
+    # Opt-in for this session only; never saved.
+    st.session_state.allow_sim_exits     = False
+
+else:
+    # A stale tab is stopped here, before it can trade on old positions.
+    _db(db.check_current, st.session_state.portfolio.get("revision"))
 
 if not hasattr(st.session_state, "toast_queue"):
     st.session_state.toast_queue = []
 
 portfolio = st.session_state.portfolio
-
-# ── Show restore banner once ──────────────────────────────────────────────────
-info = st.session_state.get("_restore_info")
-if info:
-    tv_saved = float(TOTAL_CAPITAL) + float(info.get("total_pnl", 0))
-    n_trades = len(portfolio.get("trade_history", []))
-    pnl_sign = "+" if info["total_pnl"] >= 0 else ""
-    st.success(
-        f"✅ **Session restored** — Portfolio: {format_inr(tv_saved)} | "
-        f"Total P&L: ₹{pnl_sign}{info['total_pnl']:,.0f} | "
-        f"{n_trades} trades loaded"
-    )
-    col_r1, col_r2 = st.columns([5, 1])
-    if col_r2.button("🗑 Start Fresh"):
-        db.wipe_db()
-        db.init_db()
-        st.session_state.portfolio       = make_portfolio()
-        st.session_state._restore_info   = None
-        st.session_state.last_trade_bar  = {}
-        st.session_state.last_option_bar = None
-        st.rerun()
-
 
 # ── Toast helpers ─────────────────────────────────────────────────────────────
 
@@ -191,6 +231,16 @@ def toast_avg_down(ticker: str, qty: int, price: float, new_avg: float) -> None:
     _qt(f"📉 AVG DOWN — {ticker.replace('.NS','')} bought {qty} more @ ₹{price:,.2f} | New avg: ₹{new_avg:,.2f}", "📉")
     push_notif(f"📉 AVG DOWN {ticker} +{qty} @ ₹{price:,.2f} → avg ₹{new_avg:,.2f}")
 
+def flag_fills(first_new: int, action: str) -> None:
+    """Warn after a manual close whose fill did not come from a live price."""
+    bad = [f"{t['asset']} ({t['price_source'].replace('_', ' ')} price)"
+           for t in portfolio["trade_history"][first_new:]
+           if t["price_source"] != PRICE_LIVE]
+    if bad:
+        st.session_state.exit_warning = (
+            f"⚠️ {action} did not use live prices for: " + "; ".join(bad)
+            + ". Simulated prices are synthetic, not market results.")
+
 def toast_kill() -> None:
     _qt("🚨 EMERGENCY EXIT — All positions closed", "🚨")
     push_notif("🚨 EMERGENCY EXIT — all positions closed")
@@ -205,7 +255,7 @@ mkt_open  = is_market_open()
 _stale = (
     not mkt_open
     or not _raw_mkt
-    or any(is_data_stale(df) for df in _raw_mkt.values() if df is not None)
+    or all(is_data_stale(df) for df in _raw_mkt.values() if df is not None)
 )
 
 if _stale and _raw_mkt:
@@ -254,9 +304,61 @@ st.session_state.prev_bnf_price = bnf_price
 iv = effective_iv   # used everywhere below
 
 # ══════════════════════════════════════════════════════════════════════════════
-# UNREALISED P&L REFRESH (uses effective IV)
+# PERSISTENCE + PROTECTIVE EXITS
+# Protective exits run on every refresh, even while paused or halted.
 # ══════════════════════════════════════════════════════════════════════════════
-refresh_unrealised(portfolio, market_data, bnf_price, iv)
+def _source_of(raw_df) -> str:
+    if sim_mode:
+        return PRICE_SIMULATED
+    return PRICE_LAST_KNOWN if is_data_stale(raw_df) else PRICE_LIVE
+
+
+_sources = {t: _source_of(df) for t, df in _raw_mkt.items() if df is not None and not df.empty}
+if _raw_bnf is not None and not _raw_bnf.empty:
+    _sources[BANKNIFTY_KEY] = _source_of(_raw_bnf)
+portfolio["price_sources"] = _sources   # anything missing counts as last known
+
+
+def _persist_portfolio(p: dict) -> None:
+    tv = total_portfolio_value(p, market_data, bnf_price, iv)
+    day_pnl = (None if daily_loss_unavailable(p, market_data, bnf_price, today)
+               else tv - p["start_of_day_value"])
+    _db(db.save_portfolio, p, tv, day_pnl)
+
+
+portfolio["on_change"] = _persist_portfolio   # buys and closes are saved immediately
+today = trading_date()
+
+# Marked before anything can trade, so today's loss includes today's exits.
+if ensure_day_baseline(portfolio, market_data, bnf_price, iv, today):
+    _persist_portfolio(portfolio)
+
+allow_sim_exits = bool(st.session_state.get("allow_sim_exits", False))
+_protective_closes = run_protective_exits(portfolio, market_data, bnf_price, iv,
+                                          allow_simulated=allow_sim_exits)
+for _t in _protective_closes:
+    if _t["asset_type"] == "equity":
+        toast_sell(_t["asset"], _t["quantity"], _t["exit_price"], _t["pnl"])
+    else:
+        toast_option("closed", _t["trade_type"], _t["strike"], _t["exit_price"])
+# Not re-entered in the same run that a protective exit closed them.
+_exited_equity = {t["asset"] for t in _protective_closes if t["asset_type"] == "equity"}
+_exited_option = any(t["asset_type"] == "option" for t in _protective_closes)
+
+# Everything shown below comes from what was actually saved.
+if _protective_closes:
+    _db(db.refresh_from_disk, portfolio)
+    refresh_unrealised(portfolio, market_data, bnf_price, iv)
+
+
+def _quote_allows_entry(key: str) -> bool:
+    """The strategy never adds to a position on a stale or simulated quote."""
+    return price_source(portfolio, key) == PRICE_LIVE
+
+
+def _quote_allows_signal_exit(key: str) -> bool:
+    source = price_source(portfolio, key)
+    return source == PRICE_LIVE or (source == PRICE_SIMULATED and allow_sim_exits)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # ALGORITHM ENGINE
@@ -267,6 +369,8 @@ def _best_rsi_ticker() -> tuple[str, str] | None:
     best_score = 0.0
     for ticker, df in market_data.items():
         if df is None or df.empty or ticker in portfolio["equity_positions"]:
+            continue
+        if not _quote_allows_entry(ticker):
             continue
         rsi_val = df["RSI"].iloc[-1]
         if pd.isna(rsi_val):
@@ -284,18 +388,19 @@ def _best_rsi_ticker() -> tuple[str, str] | None:
 
 
 def run_equity_algo() -> None:
-    if not portfolio["algo_running"] or portfolio["trading_halted"]:
+    if not strategy_active(portfolio):
         return
 
     n_open = len(portfolio["equity_positions"])
 
     for ticker, df in market_data.items():
-        if df is None or df.empty:
+        if df is None or df.empty or ticker in _exited_equity:
             continue
         bar_key = str(df.index[-1])
 
         # Entry
-        if get_equity_entry_signal(df, ticker, portfolio["equity_positions"]) == "buy":
+        if (_quote_allows_entry(ticker)
+                and get_equity_entry_signal(df, ticker, portfolio["equity_positions"]) == "buy"):
             if bar_key != st.session_state.last_trade_bar.get(ticker):
                 price = float(df["Close"].iloc[-1])
                 ok, _ = buy_equity(portfolio, ticker, price, reason="algo — MA/RSI signal")
@@ -307,36 +412,22 @@ def run_equity_algo() -> None:
                         st.session_state.first_trade_time = datetime.now()
 
         # MA-based exit
-        if get_ma_sell_signal(df, ticker, portfolio["equity_positions"]):
+        if (_quote_allows_signal_exit(ticker)
+                and get_ma_sell_signal(df, ticker, portfolio["equity_positions"])):
             if bar_key != st.session_state.last_trade_bar.get(f"{ticker}_sell"):
-                pos   = portfolio["equity_positions"].get(ticker, {})
-                qty   = pos.get("quantity", 0)
-                avg_e = pos.get("avg_entry_price", pos.get("entry_price", 0))
                 price = float(df["Close"].iloc[-1])
-                pnl   = (price * (1 - 0.0005) - avg_e) * qty
-                ok, _ = sell_equity(portfolio, ticker, price, reason="algo — MA crossover exit")
+                ok, _ = sell_equity(portfolio, ticker, price, reason="algo — MA crossover exit",
+                                    close_reason=CLOSE_MA_SIGNAL)
                 if ok:
                     st.session_state.last_trade_bar[f"{ticker}_sell"] = bar_key
-                    toast_sell(ticker, qty, price * (1 - 0.0005), pnl)
-
-    # SL / TP / time-limit exits
-    for ticker in list(portfolio["equity_positions"].keys()):
-        pos    = portfolio["equity_positions"][ticker]
-        cp     = pos.get("current_price", pos["entry_price"])
-        reason = get_equity_exit_signal(pos, cp)
-        if reason:
-            qty   = pos["quantity"]
-            avg_e = pos.get("avg_entry_price", pos["entry_price"])
-            pnl   = (cp * (1 - 0.0005) - avg_e) * qty
-            ok, _ = sell_equity(portfolio, ticker, cp, reason=f"algo — {reason}")
-            if ok:
-                toast_sell(ticker, qty, cp * (1 - 0.0005), pnl)
+                    trade = portfolio["trade_history"][-1]
+                    toast_sell(ticker, trade["quantity"], trade["exit_price"], trade["pnl"])
 
     # Averaging down
     for ticker in list(portfolio["equity_positions"].keys()):
         pos = portfolio["equity_positions"][ticker]
         df  = market_data.get(ticker)
-        if should_avg_down(pos, df):
+        if _quote_allows_entry(ticker) and should_avg_down(pos, df):
             cp = pos.get("current_price", pos["entry_price"])
             ok, msg = avg_down_equity(portfolio, ticker, cp)
             if ok:
@@ -369,11 +460,11 @@ def run_equity_algo() -> None:
 
 
 def run_options_algo() -> None:
-    if not portfolio["algo_running"] or portfolio["trading_halted"] or bnf_price is None:
+    if not strategy_active(portfolio) or bnf_price is None:
         print(f"[OPT] Skipped — algo_running={portfolio['algo_running']} halted={portfolio['trading_halted']} bnf={bnf_price}")
         return
-    if bnf_df is None or bnf_df.empty:
-        print("[OPT] Skipped — no BNF dataframe")
+    if bnf_df is None or bnf_df.empty or not _quote_allows_entry(BANKNIFTY_KEY):
+        print("[OPT] Skipped — no live Bank Nifty price")
         return
 
     n_open  = len(portfolio["options_positions"])
@@ -397,7 +488,9 @@ def run_options_algo() -> None:
         print(f"[OPT] FORCE ENTRY: {reason}")
 
     # ── Enter if signal and no duplicate bar (no cooldown required) ──────────
-    if signal and (n_open == 0 or bar_key != st.session_state.last_option_bar):
+    if _exited_option:
+        print("[OPT] No entry on the refresh that closed an option")
+    elif signal and (n_open == 0 or bar_key != st.session_state.last_option_bar):
         strike = get_atm_strike(bnf_price, step=100)
         ok, _  = buy_option(portfolio, signal, strike, bnf_price, iv, lots=1,
                              reason=f"algo — {reason}")
@@ -412,27 +505,15 @@ def run_options_algo() -> None:
     elif signal:
         print(f"[OPT] Signal exists but bar already processed (bar_key={bar_key})")
 
-    # ── Exit checks ───────────────────────────────────────────────────────────
-    for i in reversed(range(len(portfolio["options_positions"]))):
-        pos    = portfolio["options_positions"][i]
-        prem   = pos.get("current_premium", pos["entry_premium"])
-        reason_exit = get_options_exit_signal(pos, prem)
-        if reason_exit:
-            strike_c   = pos["strike"]
-            opt_type_c = pos["option_type"]
-            ok, _      = close_option(portfolio, i, bnf_price, iv, reason=f"algo — {reason_exit}")
-            if ok:
-                toast_option("closed", opt_type_c, strike_c, prem * (1 - OPT_SPREAD_PCT))
-                print(f"[OPT] CLOSED {opt_type_c.upper()} {strike_c} — {reason_exit}")
-
-
 def check_daily_loss_limit() -> None:
     if portfolio["trading_halted"]:
+        return   # an existing halt is only lifted by the user
+    if daily_loss_unavailable(portfolio, market_data, bnf_price, today):
         return
     tv     = total_portfolio_value(portfolio, market_data, bnf_price, iv)
-    loss_p = (portfolio["start_of_day_value"] - tv) / portfolio["start_of_day_value"]
-    if loss_p >= DAILY_LOSS_LIMIT_PCT:
+    if daily_loss_fraction(portfolio, tv) >= DAILY_LOSS_LIMIT_PCT:
         portfolio["trading_halted"] = True
+        _persist_portfolio(portfolio)
         _qt(f"🚨 TRADING HALTED — daily loss {DAILY_LOSS_LIMIT_PCT*100:.0f}% reached!", "🚨")
         push_notif("🚨 TRADING HALTED — daily loss limit reached")
 
@@ -444,9 +525,9 @@ def record_snapshot() -> None:
         portfolio["portfolio_history"] = portfolio["portfolio_history"][-2000:]
 
 
+check_daily_loss_limit()   # after protective exits, before any new entry
 run_equity_algo()
 run_options_algo()
-check_daily_loss_limit()
 record_snapshot()
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -460,12 +541,11 @@ opt_val  = options_positions_value(portfolio["options_positions"], bnf_price, iv
 cash_now = portfolio["equity_cash"] + portfolio["options_cash"]
 
 if (_now - st.session_state.last_db_save).total_seconds() >= DB_SAVE_INTERVAL_S:
-    db.save_portfolio_state(portfolio, tv_now, pnl_now)
-    db.save_open_positions(portfolio)
+    _persist_portfolio(portfolio)
     st.session_state.last_db_save = _now
 
 if (_now - st.session_state.last_analytics_save).total_seconds() >= DB_ANALYTICS_INTERVAL_S:
-    db.save_analytics(tv_now, eq_val, opt_val, cash_now)
+    _db(db.save_analytics, tv_now, eq_val, opt_val, cash_now, portfolio.get("revision"))
     st.session_state.last_analytics_save = _now
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -627,11 +707,45 @@ def build_allocation_pie(eq_v: float, opt_v: float, cash: float) -> go.Figure:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# RESTORED-SESSION BANNER  (after exits, so it shows current state)
+# ══════════════════════════════════════════════════════════════════════════════
+if st.session_state.get("_restored"):
+    _total_pnl = tv_now - TOTAL_CAPITAL
+    st.success(
+        f"✅ **Session restored** — Portfolio: {format_inr(tv_now)} | "
+        f"Cash: {format_inr(cash_now)} | "
+        f"Total P&L: ₹{'+' if _total_pnl >= 0 else ''}{_total_pnl:,.0f} | "
+        f"Open: {len(portfolio['equity_positions'])} equity, "
+        f"{len(portfolio['options_positions'])} option | "
+        f"{len(portfolio['trade_history'])} trades"
+    )
+    col_r1, col_r2 = st.columns([5, 1])
+    if col_r2.button("🗑 Start Fresh"):
+        st.session_state.confirm_reset = True
+    if st.session_state.get("confirm_reset"):
+        st.warning("**Start Fresh** discards all open positions (without selling them) and "
+                   "restores starting cash. Trade history is kept. A backup is made first.")
+        rc1, rc2, rc3 = st.columns([3, 1, 1])
+        reset_ok = rc1.checkbox("I want to clear my positions and cash", key="reset_chk")
+        if rc2.button("Reset", key="reset_exec") and reset_ok:
+            backup_path = _db(db.reset_simulation, portfolio.get("revision"))
+            st.session_state.clear()   # the next run loads the reset state
+            st.session_state.reset_backup = backup_path
+            st.rerun()
+        if rc3.button("Cancel", key="reset_cancel"):
+            st.session_state.confirm_reset = False
+            st.rerun()
+
+if st.session_state.get("reset_backup"):
+    st.info(f"Positions and cash were reset. Backup: `{st.session_state.reset_backup}`")
+
+# ══════════════════════════════════════════════════════════════════════════════
 # TOP BAR
 # ══════════════════════════════════════════════════════════════════════════════
 tv        = tv_now
-today_pnl = tv - portfolio["start_of_day_value"]
-today_pct = today_pnl / portfolio["start_of_day_value"] * 100
+loss_unavailable = daily_loss_unavailable(portfolio, market_data, bnf_price, today)
+today_pnl = None if loss_unavailable else tv - portfolio["start_of_day_value"]
+today_pct = None if loss_unavailable else today_pnl / portfolio["start_of_day_value"] * 100
 unreal    = (sum(p.get("unrealised_pnl", 0) for p in portfolio["equity_positions"].values())
              + sum(p.get("unrealised_pnl", 0) for p in portfolio["options_positions"]))
 cash      = cash_now
@@ -641,14 +755,59 @@ title_html = "📈 India Paper Trading Simulator"
 if sim_mode:
     title_html += ' &nbsp;<span class="sim-badge">⚡ SIM</span>'
 st.markdown(f"### {title_html}", unsafe_allow_html=True)
+st.info(DISCLAIMER)
+
+if not portfolio["algo_running"]:
+    st.caption("⏸ **Strategy paused.** It opens nothing until you press ▶ Resume. "
+               "Stop-loss, take-profit and time limits still apply to open positions.")
+
+def _set_sim_exits() -> None:
+    st.session_state.allow_sim_exits = st.session_state.sim_exits_toggle
+
+
+st.session_state.sim_exits_toggle = allow_sim_exits
+st.toggle("Allow automatic exits at simulated prices", key="sim_exits_toggle",
+          on_change=_set_sim_exits,
+          help="Off in every new session. Manual Sell and Emergency Exit work either way.")
+if allow_sim_exits:
+    st.error("⚠️ **Automatic exits at simulated prices are ON.** Stop-loss, take-profit, "
+             "time limits and the strategy's exit signal can close positions at synthetic "
+             "prices and record the result. This switch is off again in a new session.")
+
+_waiting = waiting_for_exit_price(portfolio, market_data, bnf_price, allow_sim_exits)
+if _waiting or (sim_mode and not allow_sim_exits):
+    st.warning(
+        "⏳ **Protective exits are waiting for a current quote** (no more than "
+        f"{QUOTE_MAX_AGE_MIN} minutes old). Stale prices never trigger them."
+        + (" Not being checked: " + "; ".join(_waiting) + "." if _waiting
+           else " No open positions are affected."))
+
+_unknown = unknown_expiry_positions(portfolio)
+if _unknown:
+    st.warning("⚠️ **Unknown option expiry:** " + "; ".join(_unknown) + ". It is carried at "
+               "its last known premium and has **no automatic stop-loss, target or time "
+               "limit**. Close it from the Bank Nifty Options tab.")
+
+if loss_unavailable:
+    st.warning(f"⏳ **{loss_unavailable}** No new daily-loss halt can trigger.")
+
+if st.session_state.get("exit_warning"):
+    st.warning(st.session_state.exit_warning)
+    if st.button("Dismiss", key="dismiss_exit_warning"):
+        del st.session_state.exit_warning
+        st.rerun()
 
 hc1, hc2, hc3, hc4, hc5, hc6, hc7, hc8 = st.columns([2, 1.4, 1.4, 1.4, 0.9, 0.8, 1, 1])
 with hc1:
     st.metric("💼 Portfolio", format_inr(tv),
-              f"{format_inr(today_pnl)} ({format_pct(today_pct)})")
+              None if loss_unavailable
+              else f"{format_inr(today_pnl)} ({format_pct(today_pct)})")
 with hc2:
-    st.metric("Today P&L", format_inr(today_pnl), format_pct(today_pct),
-              delta_color="normal" if today_pnl >= 0 else "inverse")
+    if loss_unavailable:
+        st.metric("Today P&L", "Unavailable")
+    else:
+        st.metric("Today P&L", format_inr(today_pnl), format_pct(today_pct),
+                  delta_color="normal" if today_pnl >= 0 else "inverse")
 with hc3:
     st.metric("Unrealised", format_inr(unreal),
               delta_color="normal" if unreal >= 0 else "inverse")
@@ -660,16 +819,21 @@ with hc5:
                 unsafe_allow_html=True)
     if sim_mode:
         st.caption("🔵 Simulated")
+def _toggle_algo() -> None:
+    p = st.session_state.portfolio
+    p["algo_running"] = not p["algo_running"]
+    if p["algo_running"]:   # forced-entry timers count from Resume, not page load
+        st.session_state.app_start_time = datetime.now()
+
+
 with hc6:
     algo_lbl = "⏸ Pause" if portfolio["algo_running"] else "▶ Resume"
-    if st.button(algo_lbl, use_container_width=True):
-        portfolio["algo_running"] = not portfolio["algo_running"]
-        st.rerun()
+    st.button(algo_lbl, on_click=_toggle_algo, width="stretch")
 
 # ── Sell All Equity (orange, confirmation) ────────────────────────────────────
 with hc7:
     st.markdown('<div class="sell-all-btn">', unsafe_allow_html=True)
-    if st.button("📤 Sell All Equity", use_container_width=True):
+    if st.button("📤 Sell All Equity", width="stretch"):
         st.session_state.confirm_sell_all    = True
         st.session_state.confirm_emergency   = False
     st.markdown("</div>", unsafe_allow_html=True)
@@ -677,7 +841,7 @@ with hc7:
 # ── Emergency Exit (red, confirmation) ───────────────────────────────────────
 with hc8:
     st.markdown('<div class="kill-btn">', unsafe_allow_html=True)
-    if st.button("🚨 Emergency Exit", use_container_width=True):
+    if st.button("🚨 Emergency Exit", width="stretch"):
         st.session_state.confirm_emergency   = True
         st.session_state.confirm_sell_all    = False
     st.markdown("</div>", unsafe_allow_html=True)
@@ -688,26 +852,32 @@ if st.session_state.confirm_sell_all:
     cf1.warning("⚠️ **Sell All Equity** — closes every equity position at market price. Options stay open. Algo continues.")
     confirmed = cf2.checkbox("Confirm", key="sell_all_chk")
     if cf3.button("Execute", key="sell_all_exec") and confirmed:
+        _first_new = len(portfolio["trade_history"])
         msgs = sell_all_equity(portfolio, market_data)
+        flag_fills(_first_new, "Sell All Equity")
         for m in msgs:
             push_notif(f"📤 {m}")
             _qt(f"📤 {m}", "📤")
-        db.save_portfolio_state(portfolio, tv_now, pnl_now)
-        db.save_open_positions(portfolio)
+        _persist_portfolio(portfolio)
         st.session_state.confirm_sell_all = False
         st.rerun()
 
 if st.session_state.confirm_emergency:
     cf1, cf2, cf3 = st.columns([3, 1, 1])
     cf1.error("🚨 **Emergency Exit** — closes ALL positions (equity + options) and halts the algo.")
+    _not_live = non_live_positions(portfolio)
+    if _not_live:
+        cf1.warning("⚠️ No live price for these; they would fill at a simulated or "
+                    "last-known price: " + "; ".join(_not_live))
     confirmed = cf2.checkbox("Confirm", key="emergency_chk")
     if cf3.button("Execute", key="emergency_exec") and confirmed:
+        _first_new = len(portfolio["trade_history"])
         msgs = kill_all(portfolio, market_data, bnf_price, iv)
+        flag_fills(_first_new, "Emergency Exit")
         toast_kill()
         for m in msgs:
             push_notif(f"❌ {m}")
-        db.save_portfolio_state(portfolio, tv_now, pnl_now)
-        db.save_open_positions(portfolio)
+        _persist_portfolio(portfolio)
         st.session_state.confirm_emergency = False
         st.rerun()
 
@@ -716,12 +886,14 @@ if portfolio["trading_halted"]:
     c1.error("🚨 TRADING HALTED — daily loss limit reached.")
     if c2.button("▶ Resume Trading"):
         portfolio["trading_halted"] = False
+        _persist_portfolio(portfolio)
         st.rerun()
 
 if sim_mode:
     st.warning(
         "⚡ **Simulation Mode** — Market closed/stale. Prices randomly walked ±0.1% per refresh. "
-        "Algo still generates signals for demo purposes."
+        "Manual Buy, Sell and Emergency Exit fill at these **simulated** prices. "
+        "The strategy opens no positions."
     )
 
 st.divider()
@@ -740,51 +912,44 @@ tab_eq, tab_opt, tab_hist, tab_analytics = st.tabs([
 def _equity_inline_edit(ticker: str, pos: dict, df) -> None:
     """Render inline SL/TP/partial-sell controls in a tight 6-column row."""
     c1, c2, c3, c4, c5, c6 = st.columns([2, 1, 2, 1, 2, 1])
+    # Keys change after each close, so a repeated click on the old button is ignored.
+    version = f"{position_uid(pos)}_{pos.get('close_seq', 0)}"
+    # No min/max: out-of-range values reach sell_equity, which explains the rejection.
     sell_qty = c1.number_input(
-        "Sell qty", min_value=0, max_value=pos["quantity"], value=0, step=1,
-        key=f"ie_sq_{ticker}", label_visibility="collapsed",
+        "Sell qty", value=0, step=1,
+        key=f"ie_sq_{version}", label_visibility="collapsed",
     )
-    do_sell = c2.button("Sell", key=f"ie_sb_{ticker}", use_container_width=True)
+    do_sell = c2.button("Sell", key=f"ie_sb_{version}", width="stretch")
     new_sl  = c3.number_input(
         "SL ₹", value=float(pos["stop_loss"]), step=0.5, format="%.2f",
         key=f"ie_sl_{ticker}", label_visibility="collapsed",
     )
-    do_sl   = c4.button("SL✓", key=f"ie_slb_{ticker}", use_container_width=True)
+    do_sl   = c4.button("SL✓", key=f"ie_slb_{ticker}", width="stretch")
     new_tp  = c5.number_input(
         "TP ₹", value=float(pos["take_profit"]), step=0.5, format="%.2f",
         key=f"ie_tp_{ticker}", label_visibility="collapsed",
     )
-    do_tp   = c6.button("TP✓", key=f"ie_tpb_{ticker}", use_container_width=True)
+    do_tp   = c6.button("TP✓", key=f"ie_tpb_{ticker}", width="stretch")
 
-    if do_sell and sell_qty > 0:
-        mp      = pos.get("current_price", pos["entry_price"])
-        avg_e   = pos.get("avg_entry_price", pos["entry_price"])
-        exit_px = mp * (1 - 0.0005)
-        pnl_ps  = (exit_px - avg_e) * sell_qty
-        if sell_qty == pos["quantity"]:
-            ok, _ = sell_equity(portfolio, ticker, mp, reason="manual — inline close")
-            if ok:
-                toast_sell(ticker, sell_qty, exit_px, pnl_ps)
-                st.rerun()
-        else:
-            portfolio["equity_cash"] += exit_px * sell_qty
-            pos["quantity"] -= sell_qty
-            portfolio["trade_history"].append({
-                "time": datetime.now(), "asset": ticker, "asset_type": "equity",
-                "trade_type": "long", "entry_price": avg_e, "exit_price": exit_px,
-                "quantity": sell_qty, "pnl": pnl_ps,
-                "pnl_pct": (exit_px - avg_e) / avg_e * 100 if avg_e else 0,
-                "hold_duration": fmt_duration(pos["entry_time"]),
-                "reason": "manual — partial inline sell",
-            })
-            toast_sell(ticker, sell_qty, exit_px, pnl_ps)
+    if do_sell:
+        mp = pos.get("current_price", pos["entry_price"])
+        ok, msg = sell_equity(portfolio, ticker, mp, reason="manual — inline sell",
+                              quantity=sell_qty, close_reason=CLOSE_MANUAL)
+        if ok:
+            flag_fills(len(portfolio["trade_history"]) - 1, "Manual Sell")
+            trade = portfolio["trade_history"][-1]
+            toast_sell(ticker, trade["quantity"], trade["exit_price"], trade["pnl"])
             st.rerun()
+        else:
+            st.error(msg)
     if do_sl:
         pos["stop_loss"] = float(new_sl)
+        _persist_portfolio(portfolio)
         st.toast(f"✅ SL → ₹{new_sl:,.2f}", icon="✅")
         st.rerun()
     if do_tp:
         pos["take_profit"] = float(new_tp)
+        _persist_portfolio(portfolio)
         st.toast(f"✅ TP → ₹{new_tp:,.2f}", icon="✅")
         st.rerun()
 
@@ -819,19 +984,22 @@ with tab_eq:
             sm4.metric(f"Signal {sig_icon}", sig_now.upper())
 
             st.plotly_chart(build_main_equity_chart(df_sel, ticker_sel),
-                            use_container_width=True, key="main_eq_chart")
+                            width="stretch", key="main_eq_chart")
         else:
             st.warning(f"⚠️ No data for {ticker_sel}")
 
     with col_manual:
         st.markdown("#### Manual Trade")
         st.caption(f"Stock: **{ticker_sel.replace('.NS', '')}**")
+        held = portfolio["equity_positions"].get(ticker_sel)
+        sell_version = f"{position_uid(held)}_{held.get('close_seq', 0)}" if held else "none"
         with st.form("manual_equity_form", clear_on_submit=False):
-            m_qty    = st.number_input("Quantity", min_value=1, value=10, step=1)
+            m_qty    = st.number_input("Quantity", value=10, step=1)
             m_reason = st.text_input("Reason", placeholder="e.g. breakout setup")
             mb, ms   = st.columns(2)
-            do_buy   = mb.form_submit_button("Buy",  type="primary",   use_container_width=True)
-            do_sell  = ms.form_submit_button("Sell", type="secondary", use_container_width=True)
+            do_buy   = mb.form_submit_button("Buy",  type="primary",   width="stretch")
+            do_sell  = ms.form_submit_button("Sell", type="secondary", width="stretch",
+                                             key=f"manual_sell_{sell_version}")
 
         if do_buy or do_sell:
             df_m = market_data.get(ticker_sel)
@@ -846,21 +1014,20 @@ with tab_eq:
                     if ok:
                         pos = portfolio["equity_positions"][ticker_sel]
                         toast_buy(ticker_sel, pos["quantity"], pos["entry_price"])
-                        st.success(msg)
+                        st.rerun()   # re-key the Sell button for the new position
                     else:
                         st.error(msg)
                 else:
-                    pos_b = portfolio["equity_positions"].get(ticker_sel, {})
-                    qty_b = pos_b.get("quantity", 0)
-                    avg_b = pos_b.get("avg_entry_price", pos_b.get("entry_price", mp))
-                    pnl_b = (mp * (1 - 0.0005) - avg_b) * qty_b
                     ok, msg = sell_equity(
                         portfolio, ticker_sel, mp,
                         reason=f"manual — {m_reason or 'no reason given'}",
+                        quantity=m_qty, close_reason=CLOSE_MANUAL,
                     )
                     if ok:
-                        toast_sell(ticker_sel, qty_b, mp * (1 - 0.0005), pnl_b)
-                        st.success(msg)
+                        flag_fills(len(portfolio["trade_history"]) - 1, "Manual Sell")
+                        trade = portfolio["trade_history"][-1]
+                        toast_sell(ticker_sel, trade["quantity"], trade["exit_price"], trade["pnl"])
+                        st.rerun()
                     else:
                         st.error(msg)
             else:
@@ -932,7 +1099,7 @@ with tab_eq:
                     if df_t is not None and not df_t.empty:
                         st.plotly_chart(
                             _mini_candle_chart(df_t, t, height=210),
-                            use_container_width=True,
+                            width="stretch",
                             key=f"mini_{t}_{row_start}_{col_idx}",
                         )
 
@@ -977,7 +1144,7 @@ with tab_opt:
               "🟢 Bull" if (bnf_rsi or 50) > RSI_CALL_THRESHOLD
               else ("🔴 Bear" if (bnf_rsi or 50) < RSI_PUT_THRESHOLD else "🟡"))
     m3.metric("Next Expiry", str(expiry_dt),
-              f"⚠️ Expiry Day!" if is_expiry_day else f"{tte_days:.1f} days")
+              "⚠️ Expiry Day!" if is_expiry_day else f"{tte_days:.1f} days")
     m4.metric("Options Cash", format_inr(portfolio["options_cash"]))
     m5.metric("Open Pos", len(portfolio["options_positions"]),
               f"/ {MAX_OPTIONS_POSITIONS} max")
@@ -999,7 +1166,7 @@ with tab_opt:
 
     with col_chart:
         if bnf_df is not None and not bnf_df.empty:
-            st.plotly_chart(build_bnf_chart(bnf_df), use_container_width=True, key="bnf_chart")
+            st.plotly_chart(build_bnf_chart(bnf_df), width="stretch", key="bnf_chart")
         else:
             st.warning("⚠️ BANK NIFTY data unavailable.")
 
@@ -1028,62 +1195,56 @@ with tab_opt:
                     f"CMP ₹{cp:.2f} · "
                     f"SL ₹{p['stop_loss_premium']:.2f} · "
                     f"TP ₹{p['take_profit_premium']:.2f} · "
-                    f"Exp {p['expiry']}"
+                    f"Exp {p['expiry'] or 'unknown'}"
                 )
 
                 # Options inline edit — 6-column horizontal row
                 oc1, oc2, oc3, oc4, oc5, oc6 = st.columns([2, 1, 2, 1, 2, 1])
+                uid = position_uid(p)
+                version = f"{uid}_{p.get('close_seq', 0)}"
                 close_lots = oc1.number_input(
-                    "Close lots", min_value=0, max_value=p["lots"], value=0, step=1,
-                    key=f"oc_lots_{i}", label_visibility="collapsed",
+                    "Close lots", value=0, step=1,
+                    key=f"oc_lots_{version}", label_visibility="collapsed",
                 )
-                do_close = oc2.button("Close", key=f"oc_btn_{i}", use_container_width=True)
+                do_close = oc2.button("Close", key=f"oc_btn_{version}", width="stretch")
                 sl_pct_cur = round((1 - p["stop_loss_premium"] / p["entry_premium"]) * 100)
                 tp_pct_cur = round((p["take_profit_premium"] / p["entry_premium"] - 1) * 100)
                 new_sl_pct = oc3.number_input(
                     "SL%", min_value=5, max_value=95, value=int(sl_pct_cur), step=5,
-                    key=f"oc_sl_{i}", label_visibility="collapsed",
+                    key=f"oc_sl_{uid}", label_visibility="collapsed",
                 )
-                do_sl = oc4.button("SL✓", key=f"oc_slb_{i}", use_container_width=True)
+                do_sl = oc4.button("SL✓", key=f"oc_slb_{uid}", width="stretch")
                 new_tp_pct = oc5.number_input(
                     "TP%", min_value=10, max_value=500, value=int(tp_pct_cur), step=10,
-                    key=f"oc_tp_{i}", label_visibility="collapsed",
+                    key=f"oc_tp_{uid}", label_visibility="collapsed",
                 )
-                do_tp = oc6.button("TP✓", key=f"oc_tpb_{i}", use_container_width=True)
+                do_tp = oc6.button("TP✓", key=f"oc_tpb_{uid}", width="stretch")
 
-                if do_close and close_lots > 0 and bnf_price:
-                    if close_lots == p["lots"]:
-                        strike_c = p["strike"]; opt_c = p["option_type"]
-                        ok, _ = close_option(portfolio, i, bnf_price, iv, reason="manual — inline close")
-                        if ok:
-                            toast_option("closed", opt_c, strike_c, cp * (1 - OPT_SPREAD_PCT))
-                            st.rerun()
-                    else:
-                        exit_prem = cp * (1 - OPT_SPREAD_PCT)
-                        proceeds  = exit_prem * close_lots * BANKNIFTY_LOT_SIZE
-                        pnl_o     = proceeds - p["entry_premium"] * close_lots * BANKNIFTY_LOT_SIZE
-                        portfolio["options_cash"] += proceeds
-                        p["lots"] -= close_lots
-                        portfolio["trade_history"].append({
-                            "time": datetime.now(),
-                            "asset": f"BANKNIFTY {p['option_type'].upper()} {p['strike']}",
-                            "asset_type": "option", "trade_type": p["option_type"],
-                            "entry_price": p["entry_premium"], "exit_price": exit_prem,
-                            "quantity": close_lots * BANKNIFTY_LOT_SIZE,
-                            "pnl": pnl_o,
-                            "pnl_pct": (exit_prem / p["entry_premium"] - 1) * 100,
-                            "hold_duration": fmt_duration(p["entry_time"]),
-                            "reason": "manual — partial inline close",
-                        })
-                        toast_option("closed", p["option_type"], p["strike"], exit_prem)
+                if do_close and not bnf_price:
+                    st.error("BANK NIFTY price unavailable.")
+                elif do_close:
+                    ok, msg = close_option(portfolio, i, bnf_price, iv,
+                                           reason="manual — inline close",
+                                           lots=close_lots, close_reason=CLOSE_MANUAL)
+                    if ok:
+                        flag_fills(len(portfolio["trade_history"]) - 1, "Manual close")
+                        trade = portfolio["trade_history"][-1]
+                        toast_option("closed", trade["trade_type"], trade["strike"],
+                                     trade["exit_price"])
                         st.rerun()
+                    else:
+                        st.error(msg)
 
                 if do_sl:
                     p["stop_loss_premium"] = p["entry_premium"] * (1 - new_sl_pct / 100)
-                    st.toast(f"✅ SL → {new_sl_pct}% drop", icon="✅"); st.rerun()
+                    _persist_portfolio(portfolio)
+                    st.toast(f"✅ SL → {new_sl_pct}% drop", icon="✅")
+                    st.rerun()
                 if do_tp:
                     p["take_profit_premium"] = p["entry_premium"] * (1 + new_tp_pct / 100)
-                    st.toast(f"✅ TP → {new_tp_pct}% gain", icon="✅"); st.rerun()
+                    _persist_portfolio(portfolio)
+                    st.toast(f"✅ TP → {new_tp_pct}% gain", icon="✅")
+                    st.rerun()
 
                 st.markdown("---")
         else:
@@ -1103,9 +1264,21 @@ with tab_opt:
                 ask_p = mid_p * (1 + OPT_SPREAD_PCT)
                 bid_p = mid_p * (1 - OPT_SPREAD_PCT)
                 st.caption(
-                    f"Mid ₹{mid_p:.2f} · Ask ₹{ask_p:.2f} · Bid ₹{bid_p:.2f} · "
+                    f"BSM Mid ₹{mid_p:.2f} · Ask ₹{ask_p:.2f} · Bid ₹{bid_p:.2f} · "
                     f"Cost: ₹{ask_p * o_lots * BANKNIFTY_LOT_SIZE:,.0f}"
                 )
+                _kq = kotak_option_lookup(
+                    fetch_kotak_option_chain(bnf_price) if KOTAK_ENABLED else None,
+                    float(o_strike), o_type,
+                )
+                if _kq and _kq.get("ltp"):
+                    _lb, _la = _kq.get("bid"), _kq.get("ask")
+                    _bidask = (f" · Bid ₹{_lb:.2f}" if _lb else "") + (f" · Ask ₹{_la:.2f}" if _la else "")
+                    _oi = _kq.get("oi")
+                    st.caption(
+                        f"🟢 Kotak LIVE  LTP ₹{_kq['ltp']:.2f}{_bidask}"
+                        + (f" · OI {int(_oi):,}" if _oi else "")
+                    )
                 g = get_greeks(bnf_price, int(o_strike), tte_yr, RISK_FREE_RATE, iv, o_type)
                 theta_mult = 3.0 if is_expiry_day else 1.0
                 st.caption(
@@ -1114,7 +1287,7 @@ with tab_opt:
                     f"ν {g['vega']:+.2f}/1%"
                 )
 
-            do_buy_opt = st.form_submit_button("Buy Option", type="primary", use_container_width=True)
+            do_buy_opt = st.form_submit_button("Buy Option", type="primary", width="stretch")
 
         if do_buy_opt:
             if bnf_price:
@@ -1124,31 +1297,69 @@ with tab_opt:
                 if ok:
                     pos_new = portfolio["options_positions"][-1]
                     toast_option("bought", o_type, int(o_strike), pos_new["entry_premium"])
-                    st.success(msg); st.rerun()
+                    st.success(msg)
+                    st.rerun()
                 else:
                     st.error(msg)
             else:
                 st.error("BANK NIFTY price unavailable.")
 
-    # Options chain preview
+    # Options chain preview — real Kotak Neo premiums/OI when available,
+    # Black-Scholes otherwise.
     if bnf_price:
-        with st.expander("Options Chain — Bid / Ask (BSM)"):
-            strikes = get_nearby_strikes(bnf_price, n=6, step=100)
-            chain_rows = []
-            for s in strikes:
-                mid_c = black_scholes(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "call")
-                mid_p = black_scholes(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "put")
-                cg    = get_greeks(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "call")
-                chain_rows.append({
-                    "Strike":    s,
-                    "Call Bid":  f"₹{mid_c * (1-OPT_SPREAD_PCT):.2f}",
-                    "Call Ask":  f"₹{mid_c * (1+OPT_SPREAD_PCT):.2f}",
-                    "C Δ":       f"{cg['delta']:+.3f}",
-                    "Put Bid":   f"₹{mid_p * (1-OPT_SPREAD_PCT):.2f}",
-                    "Put Ask":   f"₹{mid_p * (1+OPT_SPREAD_PCT):.2f}",
-                    "Moneyness": "🎯 ATM" if abs(s - bnf_price) < 50 else ("ITM" if s < bnf_price else "OTM"),
-                })
-            st.dataframe(pd.DataFrame(chain_rows), use_container_width=True, hide_index=True)
+        kchain = fetch_kotak_option_chain(bnf_price) if KOTAK_ENABLED else None
+
+        if kchain and kchain.get("strikes"):
+            title = f"Options Chain — LIVE (Kotak Neo, exp {kchain['expiry']})"
+            with st.expander(title):
+                st.caption(
+                    f"Real traded premiums & open interest · {len(kchain['strikes'])} strikes "
+                    f"· fetched {kchain['fetched_at']} · read-only feed"
+                )
+                chain_rows = []
+                for row in kchain["strikes"]:
+                    s = row["strike"]
+                    c, p = row.get("call") or {}, row.get("put") or {}
+                    def _px(v):
+                        return f"₹{v:.2f}" if isinstance(v, (int, float)) else "—"
+                    def _oi(v):
+                        return f"{int(v):,}" if isinstance(v, (int, float)) else "—"
+                    chain_rows.append({
+                        "Call OI":  _oi(c.get("oi")),
+                        "Call Bid": _px(c.get("bid")),
+                        "Call LTP": _px(c.get("ltp")),
+                        "Call Ask": _px(c.get("ask")),
+                        "Strike":   int(s),
+                        "Put Bid":  _px(p.get("bid")),
+                        "Put LTP":  _px(p.get("ltp")),
+                        "Put Ask":  _px(p.get("ask")),
+                        "Put OI":   _oi(p.get("oi")),
+                        "Moneyness": "🎯 ATM" if abs(s - bnf_price) < 50 else ("ITM" if s < bnf_price else "OTM"),
+                    })
+                st.dataframe(pd.DataFrame(chain_rows), width="stretch", hide_index=True)
+        else:
+            label = "Options Chain — Bid / Ask (BSM)"
+            if KOTAK_ENABLED and kotak_last_error():
+                label += "  ·  live feed unavailable"
+            with st.expander(label):
+                if KOTAK_ENABLED and kotak_last_error():
+                    st.caption(f"Kotak live feed fell back to Black-Scholes: {kotak_last_error()}")
+                strikes = get_nearby_strikes(bnf_price, n=6, step=100)
+                chain_rows = []
+                for s in strikes:
+                    mid_c = black_scholes(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "call")
+                    mid_p = black_scholes(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "put")
+                    cg    = get_greeks(bnf_price, s, tte_yr, RISK_FREE_RATE, iv, "call")
+                    chain_rows.append({
+                        "Strike":    s,
+                        "Call Bid":  f"₹{mid_c * (1-OPT_SPREAD_PCT):.2f}",
+                        "Call Ask":  f"₹{mid_c * (1+OPT_SPREAD_PCT):.2f}",
+                        "C Δ":       f"{cg['delta']:+.3f}",
+                        "Put Bid":   f"₹{mid_p * (1-OPT_SPREAD_PCT):.2f}",
+                        "Put Ask":   f"₹{mid_p * (1+OPT_SPREAD_PCT):.2f}",
+                        "Moneyness": "🎯 ATM" if abs(s - bnf_price) < 50 else ("ITM" if s < bnf_price else "OTM"),
+                    })
+                st.dataframe(pd.DataFrame(chain_rows), width="stretch", hide_index=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1162,13 +1373,16 @@ with tab_hist:
         display = df_hist[["time","asset","asset_type","trade_type",
                             "entry_price","exit_price","quantity",
                             "pnl","pnl_pct","hold_duration","reason"]].copy()
+        display["price"] = [(t.get("price_source") or "unknown").replace("_", " ")
+                            for t in history]
         display.columns = ["Time","Asset","Type","Side",
-                           "Entry ₹","Exit ₹","Qty","P&L ₹","P&L %","Duration","Reason"]
+                           "Entry ₹","Exit ₹","Qty","P&L ₹","P&L %","Duration","Reason",
+                           "Price"]
         display["Entry ₹"] = display["Entry ₹"].apply(lambda x: f"₹{x:,.2f}")
         display["Exit ₹"]  = display["Exit ₹"].apply(lambda x: f"₹{x:,.2f}")
         display["P&L ₹"]   = display["P&L ₹"].apply(lambda x: f"₹{x:+,.0f}")
         display["P&L %"]   = display["P&L %"].apply(lambda x: f"{x:+.2f}%")
-        st.dataframe(display[::-1], use_container_width=True, hide_index=True)
+        st.dataframe(display[::-1], width="stretch", hide_index=True)
 
         pnls     = df_hist["pnl"].values
         win_rate = len(pnls[pnls > 0]) / len(pnls) * 100 if len(pnls) else 0
@@ -1176,7 +1390,7 @@ with tab_hist:
         s1, s2, s3, s4, s5, s6 = st.columns(6)
         s1.metric("Total Trades",  len(pnls))
         s2.metric("Win Rate",      f"{win_rate:.1f}%")
-        s3.metric("Session P&L",   format_inr(sum(pnls)))
+        s3.metric("Realised P&L",  format_inr(sum(pnls)))
         s4.metric("Avg/Trade",     format_inr(float(np.mean(pnls))))
         s5.metric("Best",          format_inr(float(np.max(pnls))))
         s6.metric("Worst",         format_inr(float(np.min(pnls))))
@@ -1196,11 +1410,11 @@ with tab_hist:
 with tab_analytics:
     c_left, c_right = st.columns([3, 2])
     with c_left:
-        st.plotly_chart(build_equity_curve(), use_container_width=True, key="eq_curve")
+        st.plotly_chart(build_equity_curve(), width="stretch", key="eq_curve")
     with c_right:
         st.plotly_chart(
             build_allocation_pie(eq_val, opt_val, cash_now),
-            use_container_width=True, key="alloc_pie",
+            width="stretch", key="alloc_pie",
         )
 
     st.divider()
@@ -1219,7 +1433,8 @@ with tab_analytics:
     exposure_pct = (eq_val + opt_val) / tv * 100 if tv > 0 else 0
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Total Return",    format_pct(total_ret))
-    m2.metric("Today P&L",       format_inr(today_pnl))
+    m2.metric("Today P&L",
+              "Unavailable" if loss_unavailable else format_inr(today_pnl))
     m3.metric("Max Drawdown",    f"-{max_dd:.2f}%")
     m4.metric("Sharpe (approx)", f"{sharpe:.2f}")
     m5.metric("Exposure",        f"{exposure_pct:.1f}%",
@@ -1252,13 +1467,13 @@ with tab_analytics:
                                "Day %": "-", "RSI": "-", "Signal": "-",
                                "MA5 ₹": "-", "MA13 ₹": "-", "Open": ""})
     if watch_rows:
-        st.dataframe(pd.DataFrame(watch_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(watch_rows), width="stretch", hide_index=True)
 
     # All-time P&L from DB
     st.divider()
     st.markdown("#### Session History (from database)")
-    alltime_pnl   = db.get_all_time_pnl()
-    analytics_hist = db.get_analytics_history()
+    alltime_pnl   = _db(db.get_all_time_pnl)
+    analytics_hist = _db(db.get_analytics_history)
     at1, at2 = st.columns(2)
     at1.metric("All-Time P&L (DB)", format_inr(alltime_pnl),
                delta_color="normal" if alltime_pnl >= 0 else "inverse")
@@ -1276,7 +1491,7 @@ with tab_analytics:
                              xaxis_title="Time", yaxis_title="₹")
         fig_ah.update_xaxes(gridcolor="#1e1e3a")
         fig_ah.update_yaxes(gridcolor="#1e1e3a")
-        st.plotly_chart(fig_ah, use_container_width=True, key="hist_curve")
+        st.plotly_chart(fig_ah, width="stretch", key="hist_curve")
 
     st.divider()
     st.markdown("#### Capital Breakdown")
@@ -1291,7 +1506,7 @@ with tab_analytics:
 # ══════════════════════════════════════════════════════════════════════════════
 # FOOTER
 # ══════════════════════════════════════════════════════════════════════════════
-last_save = db.get_last_save_time()
+last_save = _db(db.get_last_save_time)
 last_save_fmt = (
     datetime.fromisoformat(last_save).strftime("%H:%M:%S")
     if last_save else "not yet saved"

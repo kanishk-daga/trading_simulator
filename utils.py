@@ -64,6 +64,17 @@ def is_market_open() -> bool:
     return open_t <= now <= close_t
 
 
+def trading_date(now: datetime | None = None) -> date:
+    """
+    The trading day, in Asia/Kolkata, that a moment belongs to. Saturday and
+    Sunday count as the preceding Friday. Exchange holidays are not modelled.
+    """
+    day = (now or datetime.now(IST)).astimezone(IST).date()
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
 # ─── Options expiry helpers ────────────────────────────────────────────────────
 
 def get_next_thursday() -> date:

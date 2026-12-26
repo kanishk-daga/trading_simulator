@@ -1,3 +1,5 @@
+import os
+
 # ─── Capital ───────────────────────────────────────────────────────────────────
 TOTAL_CAPITAL    = 2_500_000   # ₹25,00,000  — 25 lakhs
 EQUITY_CAPITAL   = 2_000_000   # ₹20,00,000  — 20 lakhs
@@ -9,7 +11,7 @@ EQUITY_TICKERS = [
     "TCS.NS",
     "HDFCBANK.NS",
     "INFY.NS",
-    "TATAMOTORS.NS",
+    "TMPV.NS",        # was TATAMOTORS.NS, renamed by NSE on 24 Oct 2025 (demerger)
     "SBIN.NS",
     "ADANIENT.NS",
     "WIPRO.NS",
@@ -20,6 +22,15 @@ EQUITY_TICKERS = [
 # ─── BANK NIFTY ────────────────────────────────────────────────────────────────
 BANKNIFTY_TICKER  = "^NSEBANK"
 BANKNIFTY_LOT_SIZE = 15          # simplified lot size for demo
+
+# A quote older than this is stale: shown and usable for manual trades, but it
+# never drives a protective exit, the daily-loss halt or a strategy entry.
+QUOTE_MAX_AGE_MIN = 5
+
+# A symbol that keeps returning no data (renamed, delisted) is left out of the
+# download for a while, so it cannot flood the log. It is retried later.
+MISSES_BEFORE_DISABLING = 3
+DISABLED_RETRY_S        = 15 * 60
 
 # ─── MA crossover strategy ─────────────────────────────────────────────────────
 SHORT_MA         = 5
@@ -86,9 +97,31 @@ IV_SPIKE_DECAY      = 3      # refreshes to decay spike back to normal
 
 # ─── Execution ─────────────────────────────────────────────────────────────────
 SLIPPAGE_PCT        = 0.0005     # 0.05% slippage on every entry & exit
-REFRESH_SECONDS     = 5
+# A full script run (yfinance fetch + simulated-bar indicator recompute across
+# all tickers + Kotak calls + chart rendering) can take well over 5s. Streamlit
+# can't cancel a rerun that's stuck in pure Python/pandas computation (no st.*
+# checkpoint to interrupt at), so a refresh interval shorter than the run time
+# causes reruns to pile up on top of each other indefinitely and the page never
+# finishes rendering. Keep this comfortably above worst-case run time.
+REFRESH_SECONDS     = 20
+
+# ─── Kotak Neo live F&O data (READ ONLY — never places orders) ─────────────────
+# When True, the app layers real Kotak option premiums / OI / bid-ask and real
+# equity LTPs on top of the simulator. yfinance still supplies the historical
+# 1-min window the MA/RSI strategies need. Falls back to Black-Scholes silently
+# if Kotak login or a fetch fails.
+KOTAK_ENABLED            = True
+KOTAK_UNDERLYING         = "BANKNIFTY"
+KOTAK_OPTION_CHAIN_N     = 8       # strikes each side of ATM to pull quotes for
+KOTAK_CHAIN_TTL_S        = 5       # cache live chain this long (matches REFRESH_SECONDS)
+KOTAK_EQUITY_TTL_S       = 5
+# Path to the credentials .env. Overridden by the KOTAK_ENV_PATH env var.
+KOTAK_ENV_PATH           = r"C:\Kotak_portfolio\.env"
 
 # ─── Database ──────────────────────────────────────────────────────────────────
-DB_PATH             = "trading_data.db"
+# Anchored to the project folder: a relative path would silently start a new
+# database when the app is launched from somewhere else.
+DB_PATH             = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_data.db")
+BACKUP_DIR          = os.path.join(os.path.expanduser("~"), "trading_simulator_backups")
 DB_SAVE_INTERVAL_S  = 30    # auto-save portfolio every 30 seconds
 DB_ANALYTICS_INTERVAL_S = 300  # snapshot to analytics every 5 minutes

@@ -1,0 +1,11 @@
+# Optional: live Bank Nifty option chain and equity quotes from Kotak Neo (read only).
+# The simulator runs without any of this. See KOTAK_NEO_SETUP.md.
+requests>=2.31.0
+pyotp>=2.9.0
+websocket-client>=1.8.0   # imported by the SDK at package load time
+bidict>=0.22.0            # ditto
+
+# The official SDK is installed separately, without its pinned dependencies:
+#   pip install --no-deps "git+https://github.com/Kotak-Neo/Kotak-neo-api-v2.git@v2.0.2#egg=neo_api_client"
+# Its setup pins numpy==2.1.0 and urllib3==1.26.14, which have no wheels on Python 3.13
+# and newer. It runs against current versions.

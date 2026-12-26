@@ -1,0 +1,3 @@
+# Test and lint tooling. Install together with requirements.txt.
+pytest>=8.0
+ruff>=0.14,<0.15

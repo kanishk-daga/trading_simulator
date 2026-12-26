@@ -1,5 +1,45 @@
-__pycache__/
-*.pyc
+# Databases and backups
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+trading_simulator_backups/
+backups/
+
+# Credentials and secrets
+.env*
+*.pem
+*.key
+credentials*.json
+secrets.toml
 .streamlit/secrets.toml
-trading_data.db
+
+# Caches and build output
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated files
 *.pdf
+*.log
+kotak_exploration_output/
+
+# Local tool and editor state
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

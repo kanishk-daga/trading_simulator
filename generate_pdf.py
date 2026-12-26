@@ -2,12 +2,12 @@
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.colors import HexColor, black, white
+from reportlab.lib.colors import HexColor, white
 from reportlab.lib.units import cm
-from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_JUSTIFY
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
-    HRFlowable, KeepTogether,
+    HRFlowable,
 )
 from reportlab.platypus import PageBreak
 from datetime import datetime
@@ -193,7 +193,7 @@ story += [
             ["TCS",                 "TCS.NS",       "Equity watchlist / algo trading"],
             ["HDFC Bank",           "HDFCBANK.NS",  "Equity watchlist / algo trading"],
             ["Infosys",             "INFY.NS",      "Equity watchlist / algo trading"],
-            ["Tata Motors",         "TATAMOTORS.NS","Equity watchlist / algo trading"],
+            ["Tata Motors PV",      "TMPV.NS",      "Equity watchlist / algo trading"],
             ["SBI",                 "SBIN.NS",      "Equity watchlist / algo trading"],
             ["Adani Enterprises",   "ADANIENT.NS",  "Equity watchlist / algo trading"],
             ["Wipro",               "WIPRO.NS",     "Equity watchlist / algo trading"],
